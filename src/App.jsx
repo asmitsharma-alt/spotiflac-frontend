@@ -17,9 +17,12 @@ import {
   RefreshCw,
   Copy,
   Check,
+  Cloud,
+  Folder,
+  LogOut,
 } from "lucide-react";
 import confetti from "canvas-confetti";
-import { API_BASE_URL } from "./config";
+import { API_BASE_URL, GOOGLE_CLIENT_ID } from "./config";
 
 export default function App() {
   const [url, setUrl] = useState("");
@@ -36,6 +39,60 @@ export default function App() {
   const [downloadSuccess, setDownloadSuccess] = useState(false);
   const [history, setHistory] = useState([]);
   const [copied, setCopied] = useState(false);
+
+  // Google Drive Cloud Upload States
+  const [saveTarget, setSaveTarget] = useState("device"); // "device" | "drive"
+  const [driveToken, setDriveToken] = useState(() => {
+    try {
+      return sessionStorage.getItem("spotiflac_gdrive_token") || null;
+    } catch {
+      return null;
+    }
+  });
+  const [driveResult, setDriveResult] = useState(null);
+  const [isConnectingDrive, setIsConnectingDrive] = useState(false);
+
+  const connectGoogleDrive = () => {
+    if (!window.google?.accounts?.oauth2) {
+      setError("Google authentication service is initializing. Please try again in a moment.");
+      return;
+    }
+    setIsConnectingDrive(true);
+    setError(null);
+    try {
+      const client = window.google.accounts.oauth2.initTokenClient({
+        client_id: GOOGLE_CLIENT_ID,
+        scope: "https://www.googleapis.com/auth/drive.file",
+        callback: (response) => {
+          setIsConnectingDrive(false);
+          if (response.error) {
+            setError(`Google Drive login notice: ${response.error}`);
+            return;
+          }
+          if (response.access_token) {
+            setDriveToken(response.access_token);
+            try {
+              sessionStorage.setItem("spotiflac_gdrive_token", response.access_token);
+            } catch {}
+            setSaveTarget("drive");
+          }
+        },
+      });
+      client.requestAccessToken({ prompt: "" });
+    } catch (err) {
+      setIsConnectingDrive(false);
+      setError(`Google Drive connection error: ${err.message}`);
+    }
+  };
+
+  const disconnectGoogleDrive = () => {
+    setDriveToken(null);
+    setDriveResult(null);
+    try {
+      sessionStorage.removeItem("spotiflac_gdrive_token");
+    } catch {}
+    setSaveTarget("device");
+  };
 
   // Load history from localStorage
   useEffect(() => {
@@ -118,69 +175,126 @@ export default function App() {
       return;
     }
 
+    if (saveTarget === "drive" && !driveToken) {
+      connectGoogleDrive();
+      return;
+    }
+
     setIsDownloading(true);
     setError(null);
     setDownloadSuccess(false);
+    setDriveResult(null);
     setDownloadStep("Connecting to Hi-Fi streaming providers...");
 
     try {
-      // Step feedback animation
-      const stepTimer1 = setTimeout(() => {
-        setDownloadStep("Matching lossless audio stream on Tidal / Qobuz...");
-      }, 3000);
-      const stepTimer2 = setTimeout(() => {
-        setDownloadStep("Tagging FLAC metadata, synced lyrics & HD artwork...");
-      }, 7000);
-      const stepTimer3 = setTimeout(() => {
-        setDownloadStep("Preparing file stream for download...");
-      }, 12000);
+      if (saveTarget === "drive") {
+        const stepTimer1 = setTimeout(() => {
+          setDownloadStep("Extracting full-fidelity audio on server...");
+        }, 3000);
+        const stepTimer2 = setTimeout(() => {
+          setDownloadStep("Tagging metadata, cover art & synced lyrics...");
+        }, 7000);
+        const stepTimer3 = setTimeout(() => {
+          setDownloadStep("Transferring directly from server to Google Drive / SpotiFLAC...");
+        }, 12000);
 
-      const downloadEndpoint = `${API_BASE_URL}/api/download?url=${encodeURIComponent(
-        url.trim()
-      )}&quality=${quality}&embed_lyrics=${embedLyrics}`;
+        const response = await fetch(`${API_BASE_URL}/api/save-to-drive`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: url.trim(),
+            quality: quality,
+            embed_lyrics: embedLyrics,
+            access_token: driveToken,
+          }),
+        });
 
-      const response = await fetch(downloadEndpoint);
+        clearTimeout(stepTimer1);
+        clearTimeout(stepTimer2);
+        clearTimeout(stepTimer3);
 
-      clearTimeout(stepTimer1);
-      clearTimeout(stepTimer2);
-      clearTimeout(stepTimer3);
+        if (!response.ok) {
+          const errJson = await response.json().catch(() => ({}));
+          if (response.status === 401) {
+            disconnectGoogleDrive();
+            throw new Error("Google Drive access expired. Please reconnect your Google Drive.");
+          }
+          throw new Error(
+            errJson.detail || `Server error (${response.status}) while saving to Google Drive.`
+          );
+        }
 
-      if (!response.ok) {
-        const errJson = await response.json().catch(() => ({}));
-        throw new Error(
-          errJson.detail || `Server error (${response.status}) while retrieving audio.`
-        );
+        const driveData = await response.json();
+        setDriveResult(driveData);
+
+        // Celebration
+        confetti({
+          particleCount: 90,
+          spread: 80,
+          origin: { y: 0.6 },
+          colors: ["#1DB954", "#4285F4", "#FBBC05", "#34A853"],
+        });
+
+        setDownloadSuccess(true);
+      } else {
+        // Step feedback animation
+        const stepTimer1 = setTimeout(() => {
+          setDownloadStep("Matching lossless audio stream on Tidal / Qobuz...");
+        }, 3000);
+        const stepTimer2 = setTimeout(() => {
+          setDownloadStep("Tagging FLAC metadata, synced lyrics & HD artwork...");
+        }, 7000);
+        const stepTimer3 = setTimeout(() => {
+          setDownloadStep("Preparing file stream for download...");
+        }, 12000);
+
+        const downloadEndpoint = `${API_BASE_URL}/api/download?url=${encodeURIComponent(
+          url.trim()
+        )}&quality=${quality}&embed_lyrics=${embedLyrics}`;
+
+        const response = await fetch(downloadEndpoint);
+
+        clearTimeout(stepTimer1);
+        clearTimeout(stepTimer2);
+        clearTimeout(stepTimer3);
+
+        if (!response.ok) {
+          const errJson = await response.json().catch(() => ({}));
+          throw new Error(
+            errJson.detail || `Server error (${response.status}) while retrieving audio.`
+          );
+        }
+
+        // Extract filename from header if available
+        let filename = `${trackInfo?.title || "track"} - ${trackInfo?.artists || "artist"}.flac`;
+        const disposition = response.headers.get("Content-Disposition");
+        if (disposition && disposition.includes("filename=")) {
+          const match = disposition.match(/filename="?([^"]+)"?/);
+          if (match && match[1]) filename = match[1];
+        }
+
+        // Convert stream to Blob and trigger browser download
+        setDownloadStep("Saving to your device...");
+        const blob = await response.blob();
+        const downloadUrl = window.URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = downloadUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(downloadUrl);
+
+        // Celebration
+        confetti({
+          particleCount: 80,
+          spread: 70,
+          origin: { y: 0.6 },
+          colors: ["#1DB954", "#1ed760", "#ffffff", "#38bdf8"],
+        });
+
+        setDownloadSuccess(true);
       }
-
-      // Extract filename from header if available
-      let filename = `${trackInfo?.title || "track"} - ${trackInfo?.artists || "artist"}.flac`;
-      const disposition = response.headers.get("Content-Disposition");
-      if (disposition && disposition.includes("filename=")) {
-        const match = disposition.match(/filename="?([^"]+)"?/);
-        if (match && match[1]) filename = match[1];
-      }
-
-      // Convert stream to Blob and trigger browser download
-      setDownloadStep("Saving to your device...");
-      const blob = await response.blob();
-      const downloadUrl = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = downloadUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(downloadUrl);
-
-      // Celebration
-      confetti({
-        particleCount: 80,
-        spread: 70,
-        origin: { y: 0.6 },
-        colors: ["#1DB954", "#1ed760", "#ffffff", "#38bdf8"],
-      });
-
-      setDownloadSuccess(true);
 
       // Save to recent history
       if (trackInfo) {
@@ -353,28 +467,87 @@ export default function App() {
           </div>
 
           {/* Controls: Quality Pills & Lyrics Toggle */}
+          {/* Controls: Quality, Destination & Lyrics Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/5">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider mr-1">
-                Quality:
-              </span>
-              {[
-                { id: "LOSSLESS", label: "FLAC Lossless", badge: "24-bit / 16-bit" },
-                { id: "HIGH", label: "320k MP3", badge: "High" },
-                { id: "MEDIUM", label: "192k MP3", badge: "Standard" },
-              ].map((opt) => (
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-gray-400 uppercase tracking-wider mr-1">
+                  Quality:
+                </span>
+                {[
+                  { id: "LOSSLESS", label: "FLAC Lossless", badge: "24-bit / 16-bit" },
+                  { id: "HIGH", label: "320k MP3", badge: "High" },
+                  { id: "MEDIUM", label: "192k MP3", badge: "Standard" },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    onClick={() => setQuality(opt.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-medium transition flex items-center gap-1.5 ${
+                      quality === opt.id
+                        ? "bg-[#1DB954] text-black font-semibold shadow-md shadow-[#1DB954]/20"
+                        : "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {/* Destination Selector: Local Device vs Google Drive */}
+              <div className="flex items-center gap-1 bg-white/5 p-1 rounded-xl border border-white/10">
                 <button
-                  key={opt.id}
-                  onClick={() => setQuality(opt.id)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-medium transition flex items-center gap-1.5 ${
-                    quality === opt.id
-                      ? "bg-[#1DB954] text-black font-semibold shadow-md shadow-[#1DB954]/20"
-                      : "bg-white/5 text-gray-400 hover:text-white hover:bg-white/10"
+                  type="button"
+                  onClick={() => setSaveTarget("device")}
+                  className={`px-3 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1.5 ${
+                    saveTarget === "device"
+                      ? "bg-[#1DB954] text-black font-semibold shadow-sm shadow-[#1DB954]/20"
+                      : "text-gray-400 hover:text-white"
                   }`}
                 >
-                  <span>{opt.label}</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Device</span>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!driveToken) {
+                      connectGoogleDrive();
+                    } else {
+                      setSaveTarget("drive");
+                    }
+                  }}
+                  disabled={isConnectingDrive}
+                  className={`px-3 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1.5 ${
+                    saveTarget === "drive"
+                      ? "bg-[#4285F4] text-white font-semibold shadow-sm shadow-[#4285F4]/30"
+                      : "text-gray-400 hover:text-white hover:bg-white/5"
+                  }`}
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>
+                    {isConnectingDrive
+                      ? "Connecting..."
+                      : driveToken
+                      ? "Google Drive ✓"
+                      : "Connect Drive"}
+                  </span>
+                </button>
+              </div>
+
+              {driveToken && (
+                <div className="flex items-center gap-2 text-[11px] text-blue-300 bg-blue-500/10 border border-blue-500/20 px-2.5 py-1 rounded-lg">
+                  <Folder className="w-3 h-3 text-[#4285F4]" />
+                  <span>Folder: SpotiFLAC</span>
+                  <button
+                    type="button"
+                    onClick={disconnectGoogleDrive}
+                    title="Disconnect Google Drive"
+                    className="text-gray-400 hover:text-red-300 transition ml-1"
+                  >
+                    <LogOut className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Embed Lyrics Switch */}
@@ -491,17 +664,67 @@ export default function App() {
                 <div>
                   {downloadSuccess ? (
                     <div className="flex flex-col sm:flex-row items-center gap-3">
-                      <div className="inline-flex items-center gap-2 bg-[#1DB954]/20 border border-[#1DB954]/40 text-[#1DB954] px-5 py-3 rounded-2xl text-sm font-semibold">
-                        <CheckCircle2 className="w-5 h-5" />
-                        <span>Download Complete! Saved to your device</span>
-                      </div>
-                      <button
-                        onClick={handleDownload}
-                        className="text-xs text-gray-400 hover:text-white underline py-2"
-                      >
-                        Download Again
-                      </button>
+                      {saveTarget === "drive" ? (
+                        <>
+                          <div className="inline-flex items-center gap-2 bg-[#4285F4]/20 border border-[#4285F4]/40 text-[#4285F4] px-5 py-3 rounded-2xl text-sm font-semibold">
+                            <CheckCircle2 className="w-5 h-5 text-[#34A853]" />
+                            <span>Saved to Google Drive ({driveResult?.folder_name || "SpotiFLAC"})</span>
+                          </div>
+                          {driveResult?.web_view_link && (
+                            <a
+                              href={driveResult.web_view_link}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white font-medium transition"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Open in Drive</span>
+                            </a>
+                          )}
+                          <button
+                            onClick={handleDownload}
+                            className="text-xs text-gray-400 hover:text-white underline py-2"
+                          >
+                            Save Again
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <div className="inline-flex items-center gap-2 bg-[#1DB954]/20 border border-[#1DB954]/40 text-[#1DB954] px-5 py-3 rounded-2xl text-sm font-semibold">
+                            <CheckCircle2 className="w-5 h-5" />
+                            <span>Download Complete! Saved to your device</span>
+                          </div>
+                          <button
+                            onClick={handleDownload}
+                            className="text-xs text-gray-400 hover:text-white underline py-2"
+                          >
+                            Download Again
+                          </button>
+                        </>
+                      )}
                     </div>
+                  ) : saveTarget === "drive" ? (
+                    <button
+                      onClick={handleDownload}
+                      disabled={isDownloading}
+                      className={`w-full sm:w-auto px-8 py-3.5 rounded-2xl font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 transition shadow-xl ${
+                        isDownloading
+                          ? "bg-[#4285F4]/40 text-white cursor-not-allowed"
+                          : "bg-[#4285F4] hover:bg-[#3367D6] text-white hover:shadow-[#4285F4]/30 hover:scale-[1.02] active:scale-[0.98]"
+                      }`}
+                    >
+                      {isDownloading ? (
+                        <>
+                          <RefreshCw className="w-5 h-5 animate-spin" />
+                          <span>{downloadStep || "Saving to Google Drive..."}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Cloud className="w-5 h-5 stroke-[2.5]" />
+                          <span>Save {quality} to Google Drive</span>
+                        </>
+                      )}
+                    </button>
                   ) : (
                     <button
                       onClick={handleDownload}
