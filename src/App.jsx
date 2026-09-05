@@ -116,9 +116,15 @@ export default function App() {
     const savedJobId = localStorage.getItem("spotiflac_active_job_id");
     if (savedJobId) {
       fetch(`${API_BASE_URL}/api/jobs/${savedJobId}`)
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => {
+          if (r.ok) return r.json();
+          if (r.status === 404) {
+            localStorage.removeItem("spotiflac_active_job_id");
+          }
+          return null;
+        })
         .then((data) => {
-          if (data) {
+          if (data && data.job_id) {
             setActiveJob(data);
             if (data.status === "completed") {
               setDownloadSuccess(true);
@@ -149,6 +155,19 @@ export default function App() {
             });
             setDownloadSuccess(true);
           }
+        } else if (res.status === 404) {
+          // If server redeployed or restarted, the temporary job memory reset
+          localStorage.removeItem("spotiflac_active_job_id");
+          setActiveJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: "failed",
+                  error:
+                    "Server refreshed or job session expired. Please click Dismiss and retry.",
+                }
+              : null
+          );
         }
       } catch (err) {
         console.warn("Job poll error:", err);
@@ -678,7 +697,7 @@ export default function App() {
             </div>
 
             {/* Tab-Close Immunity Banner */}
-            {activeJob.status !== "completed" && (
+            {activeJob.status !== "completed" && activeJob.status !== "failed" && (
               <div className="mb-5 p-3.5 rounded-2xl bg-blue-500/10 border border-blue-500/25 flex items-start gap-3">
                 <Cloud className="w-5 h-5 text-[#4285F4] flex-shrink-0 mt-0.5" />
                 <div className="text-xs text-blue-200/90 leading-relaxed">
@@ -686,6 +705,17 @@ export default function App() {
                   <span className="underline font-semibold text-white">close this browser tab</span>, lock your screen,
                   or turn off your device. The cloud server will continue downloading and uploading all tracks
                   directly into your Google Drive (<span className="text-blue-300 font-mono">SpotiFLAC</span> folder).
+                </div>
+              </div>
+            )}
+
+            {/* Error or Interruption Alert */}
+            {activeJob.status === "failed" && (
+              <div className="mb-5 p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 flex items-start gap-3">
+                <AlertCircle className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
+                <div className="text-xs text-red-200/90 leading-relaxed">
+                  <strong className="text-white">Notice: </strong>
+                  {activeJob.error || "The background task encountered an error or was interrupted. Click Dismiss and retry."}
                 </div>
               </div>
             )}
