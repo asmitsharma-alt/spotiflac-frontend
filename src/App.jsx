@@ -20,6 +20,7 @@ import {
   Cloud,
   Folder,
   LogOut,
+  ListMusic,
 } from "lucide-react";
 import confetti from "canvas-confetti";
 import { API_BASE_URL, GOOGLE_CLIENT_ID } from "./config";
@@ -51,6 +52,9 @@ export default function App() {
   });
   const [driveResult, setDriveResult] = useState(null);
   const [isConnectingDrive, setIsConnectingDrive] = useState(false);
+
+  // Autonomous Cloud Background Job State
+  const [activeJob, setActiveJob] = useState(null);
 
   const connectGoogleDrive = () => {
     if (!window.google?.accounts?.oauth2) {
@@ -94,15 +98,65 @@ export default function App() {
     setSaveTarget("device");
   };
 
-  // Load history from localStorage
+  const clearActiveJob = () => {
+    setActiveJob(null);
+    setDownloadSuccess(false);
+    try {
+      localStorage.removeItem("spotiflac_active_job_id");
+    } catch {}
+  };
+
+  // Load history from localStorage and restore background job
   useEffect(() => {
     try {
       const saved = localStorage.getItem("spotiflac_history");
       if (saved) setHistory(JSON.parse(saved));
-    } catch {
-      // ignore
+    } catch {}
+
+    const savedJobId = localStorage.getItem("spotiflac_active_job_id");
+    if (savedJobId) {
+      fetch(`${API_BASE_URL}/api/jobs/${savedJobId}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data) {
+            setActiveJob(data);
+            if (data.status === "completed") {
+              setDownloadSuccess(true);
+            }
+          }
+        })
+        .catch(() => {});
     }
   }, []);
+
+  // Poll active background job until completion
+  useEffect(() => {
+    if (!activeJob || !activeJob.job_id) return;
+    if (activeJob.status === "completed" || activeJob.status === "failed") return;
+
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/jobs/${activeJob.job_id}`);
+        if (res.ok) {
+          const jobData = await res.json();
+          setActiveJob(jobData);
+          if (jobData.status === "completed") {
+            confetti({
+              particleCount: 90,
+              spread: 80,
+              origin: { y: 0.6 },
+              colors: ["#1DB954", "#4285F4", "#FBBC05", "#34A853"],
+            });
+            setDownloadSuccess(true);
+          }
+        }
+      } catch (err) {
+        console.warn("Job poll error:", err);
+      }
+    }, 2500);
+
+    return () => clearInterval(interval);
+  }, [activeJob?.job_id, activeJob?.status]);
 
   // Check backend health on mount
   useEffect(() => {
@@ -122,13 +176,13 @@ export default function App() {
     }
   };
 
-  // Auto-fetch track info when valid Spotify URL is pasted
+  // Auto-fetch track or collection info when valid Spotify URL is pasted
   useEffect(() => {
     const trimmed = url.trim();
-    if (trimmed.includes("open.spotify.com/track/")) {
+    if (trimmed.includes("open.spotify.com/")) {
       fetchTrackInfo(trimmed);
     } else {
-      if (!isDownloading) {
+      if (!isDownloading && !activeJob) {
         setTrackInfo(null);
         setError(null);
       }
@@ -170,8 +224,8 @@ export default function App() {
   };
 
   const handleDownload = async () => {
-    if (!url || !url.includes("open.spotify.com/track/")) {
-      setError("Please provide a valid Spotify track link.");
+    if (!url || !url.includes("open.spotify.com/")) {
+      setError("Please provide a valid Spotify link.");
       return;
     }
 
@@ -188,17 +242,8 @@ export default function App() {
 
     try {
       if (saveTarget === "drive") {
-        const stepTimer1 = setTimeout(() => {
-          setDownloadStep("Extracting full-fidelity audio on server...");
-        }, 3000);
-        const stepTimer2 = setTimeout(() => {
-          setDownloadStep("Tagging metadata, cover art & synced lyrics...");
-        }, 7000);
-        const stepTimer3 = setTimeout(() => {
-          setDownloadStep("Transferring directly from server to Google Drive / SpotiFLAC...");
-        }, 12000);
-
-        const response = await fetch(`${API_BASE_URL}/api/save-to-drive`, {
+        setDownloadStep("Initializing autonomous cloud job on server...");
+        const response = await fetch(`${API_BASE_URL}/api/jobs/save-to-drive`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -209,10 +254,6 @@ export default function App() {
           }),
         });
 
-        clearTimeout(stepTimer1);
-        clearTimeout(stepTimer2);
-        clearTimeout(stepTimer3);
-
         if (!response.ok) {
           const errJson = await response.json().catch(() => ({}));
           if (response.status === 401) {
@@ -220,22 +261,19 @@ export default function App() {
             throw new Error("Google Drive access expired. Please reconnect your Google Drive.");
           }
           throw new Error(
-            errJson.detail || `Server error (${response.status}) while saving to Google Drive.`
+            errJson.detail || `Server error (${response.status}) while starting cloud transfer.`
           );
         }
 
-        const driveData = await response.json();
-        setDriveResult(driveData);
+        const jobData = await response.json();
+        setActiveJob(jobData);
+        try {
+          localStorage.setItem("spotiflac_active_job_id", jobData.job_id);
+        } catch {}
 
-        // Celebration
-        confetti({
-          particleCount: 90,
-          spread: 80,
-          origin: { y: 0.6 },
-          colors: ["#1DB954", "#4285F4", "#FBBC05", "#34A853"],
-        });
-
-        setDownloadSuccess(true);
+        setIsDownloading(false);
+        setDownloadStep("");
+        return;
       } else {
         // Step feedback animation
         const stepTimer1 = setTimeout(() => {
@@ -585,7 +623,151 @@ export default function App() {
           </div>
         )}
 
-        {/* Track Preview Card */}
+        {/* Active Cloud Background Job Progress Card */}
+        {activeJob && (
+          <div className="w-full glass-panel rounded-3xl p-6 sm:p-8 mb-8 border border-[#4285F4]/30 shadow-2xl bg-[#0b1329]/80 backdrop-blur-xl relative overflow-hidden">
+            <div className="absolute top-0 right-0 w-80 h-80 bg-blue-500/10 rounded-full blur-3xl pointer-events-none -z-10" />
+
+            {/* Header */}
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-4 border-b border-white/10">
+              <div className="flex items-center gap-2.5">
+                <span className="relative flex h-3 w-3">
+                  {activeJob.status === "in_progress" || activeJob.status === "queued" ? (
+                    <>
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-3 w-3 bg-blue-500"></span>
+                    </>
+                  ) : activeJob.status === "completed" ? (
+                    <span className="relative inline-flex rounded-full h-3 w-3 bg-[#34A853]"></span>
+                  ) : (
+                    <span className="relative inline-flex rounded-full h-3 w-3 bg-red-500"></span>
+                  )}
+                </span>
+                <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
+                  <span>{activeJob.name || "Cloud Transfer Job"}</span>
+                  <span className="text-xs px-2.5 py-0.5 rounded-full font-normal bg-white/10 text-gray-300">
+                    {activeJob.total_tracks} track{activeJob.total_tracks === 1 ? "" : "s"}
+                  </span>
+                </h3>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span
+                  className={`text-xs px-3 py-1 rounded-full font-semibold ${
+                    activeJob.status === "completed"
+                      ? "bg-[#34A853]/20 text-[#34A853] border border-[#34A853]/30"
+                      : activeJob.status === "failed"
+                      ? "bg-red-500/20 text-red-300 border border-red-500/30"
+                      : "bg-[#4285F4]/20 text-blue-300 border border-[#4285F4]/30 animate-pulse"
+                  }`}
+                >
+                  {activeJob.status === "completed"
+                    ? "Transfer Complete ✓"
+                    : activeJob.status === "failed"
+                    ? "Transfer Notice"
+                    : "Running in Cloud"}
+                </span>
+
+                <button
+                  onClick={clearActiveJob}
+                  className="text-xs text-gray-400 hover:text-white px-2 py-1 rounded-lg hover:bg-white/10 transition"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+
+            {/* Tab-Close Immunity Banner */}
+            {activeJob.status !== "completed" && (
+              <div className="mb-5 p-3.5 rounded-2xl bg-blue-500/10 border border-blue-500/25 flex items-start gap-3">
+                <Cloud className="w-5 h-5 text-[#4285F4] flex-shrink-0 mt-0.5" />
+                <div className="text-xs text-blue-200/90 leading-relaxed">
+                  <strong className="text-white">Tab-Independent Cloud Transfer:</strong> You can safely{" "}
+                  <span className="underline font-semibold text-white">close this browser tab</span>, lock your screen,
+                  or turn off your device. The cloud server will continue downloading and uploading all tracks
+                  directly into your Google Drive (<span className="text-blue-300 font-mono">SpotiFLAC</span> folder).
+                </div>
+              </div>
+            )}
+
+            {/* Progress bar */}
+            <div className="mb-4">
+              <div className="flex justify-between text-xs text-gray-300 mb-1.5 font-medium">
+                <span className="truncate max-w-[70%]">
+                  {activeJob.status === "completed"
+                    ? `All ${activeJob.total_tracks} tracks uploaded!`
+                    : activeJob.current_track_title
+                    ? `Processing: ${activeJob.current_track_title}`
+                    : "Starting cloud task..."}
+                </span>
+                <span className="font-mono">
+                  {activeJob.completed_tracks} / {activeJob.total_tracks} (
+                  {activeJob.total_tracks > 0
+                    ? Math.round((activeJob.completed_tracks / activeJob.total_tracks) * 100)
+                    : 0}
+                  %)
+                </span>
+              </div>
+              <div className="w-full h-3 rounded-full bg-white/10 overflow-hidden relative">
+                <div
+                  className={`h-full transition-all duration-500 rounded-full ${
+                    activeJob.status === "completed"
+                      ? "bg-gradient-to-r from-[#1DB954] to-emerald-400"
+                      : "bg-gradient-to-r from-[#4285F4] via-blue-400 to-[#1DB954]"
+                  }`}
+                  style={{
+                    width: `${
+                      activeJob.total_tracks > 0
+                        ? Math.max(5, Math.round((activeJob.completed_tracks / activeJob.total_tracks) * 100))
+                        : 5
+                    }%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Uploaded Files List */}
+            {activeJob.items && activeJob.items.length > 0 && (
+              <div className="mt-4 pt-3 border-t border-white/10">
+                <p className="text-xs font-semibold text-gray-400 mb-2 uppercase tracking-wider">
+                  Transferred Tracks ({activeJob.items.length}):
+                </p>
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                  {activeJob.items.map((item, i) => (
+                    <div
+                      key={i}
+                      className="flex items-center justify-between gap-3 text-xs bg-black/40 border border-white/5 px-3 py-2 rounded-xl"
+                    >
+                      <div className="flex items-center gap-2 truncate">
+                        {item.status === "completed" ? (
+                          <CheckCircle2 className="w-4 h-4 text-[#34A853] flex-shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                        )}
+                        <span className="text-gray-200 truncate font-medium">
+                          {item.title} - {item.artists}
+                        </span>
+                      </div>
+                      {item.web_view_link && (
+                        <a
+                          href={item.web_view_link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center gap-1 text-[11px] text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap"
+                        >
+                          <span>Open in Drive</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Track / Collection Preview Card */}
         {trackInfo && (
           <div className="w-full glass-panel rounded-3xl p-6 sm:p-8 mb-10 border border-white/10 shadow-2xl relative overflow-hidden">
             <div className="flex flex-col sm:flex-row items-center sm:items-start gap-6">
@@ -595,7 +777,7 @@ export default function App() {
                   <div className="relative">
                     <img
                       src={trackInfo.cover_url}
-                      alt={trackInfo.title}
+                      alt={trackInfo.title || trackInfo.name}
                       className="w-36 h-36 sm:w-44 sm:h-44 rounded-2xl object-cover shadow-2xl border border-white/10"
                     />
                     <div
@@ -620,29 +802,42 @@ export default function App() {
                     <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono uppercase tracking-wider bg-[#1DB954]/15 text-[#1DB954] border border-[#1DB954]/30">
                       {quality}
                     </span>
-                    {trackInfo.isrc && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono text-gray-400 bg-white/5">
-                        ISRC: {trackInfo.isrc}
+                    {trackInfo.is_collection ? (
+                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono uppercase tracking-wider bg-blue-500/20 text-blue-300 border border-blue-500/30 flex items-center gap-1">
+                        <ListMusic className="w-3 h-3" />
+                        <span>{trackInfo.type || "Collection"} · {trackInfo.total_tracks} tracks</span>
                       </span>
-                    )}
-                    {trackInfo.plays && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] text-gray-400 bg-white/5">
-                        {Number(trackInfo.plays).toLocaleString()} plays
-                      </span>
+                    ) : (
+                      <>
+                        {trackInfo.isrc && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono text-gray-400 bg-white/5">
+                            ISRC: {trackInfo.isrc}
+                          </span>
+                        )}
+                        {trackInfo.plays && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] text-gray-400 bg-white/5">
+                            {Number(trackInfo.plays).toLocaleString()} plays
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
 
                   <h2 className="text-xl sm:text-2xl font-bold text-white mb-1.5 leading-snug">
-                    {trackInfo.title}
+                    {trackInfo.is_collection ? trackInfo.name : trackInfo.title}
                   </h2>
                   <p className="text-base text-[#1DB954] font-medium mb-3">
-                    {trackInfo.artists}
+                    {trackInfo.is_collection
+                      ? `${trackInfo.total_tracks} songs ready for cloud transfer`
+                      : trackInfo.artists}
                   </p>
 
                   <div className="text-xs text-gray-400 flex flex-wrap items-center justify-center sm:justify-start gap-x-4 gap-y-1 mb-6">
-                    <span>
-                      Album: <strong className="text-gray-200">{trackInfo.album}</strong>
-                    </span>
+                    {trackInfo.album && (
+                      <span>
+                        Album: <strong className="text-gray-200">{trackInfo.album}</strong>
+                      </span>
+                    )}
                     {trackInfo.duration_ms && (
                       <span className="flex items-center gap-1">
                         <Clock className="w-3 h-3" />
@@ -662,66 +857,29 @@ export default function App() {
 
                 {/* Primary Action Button */}
                 <div>
-                  {downloadSuccess ? (
-                    <div className="flex flex-col sm:flex-row items-center gap-3">
-                      {saveTarget === "drive" ? (
-                        <>
-                          <div className="inline-flex items-center gap-2 bg-[#4285F4]/20 border border-[#4285F4]/40 text-[#4285F4] px-5 py-3 rounded-2xl text-sm font-semibold">
-                            <CheckCircle2 className="w-5 h-5 text-[#34A853]" />
-                            <span>Saved to Google Drive ({driveResult?.folder_name || "SpotiFLAC"})</span>
-                          </div>
-                          {driveResult?.web_view_link && (
-                            <a
-                              href={driveResult.web_view_link}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white font-medium transition"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Open in Drive</span>
-                            </a>
-                          )}
-                          <button
-                            onClick={handleDownload}
-                            className="text-xs text-gray-400 hover:text-white underline py-2"
-                          >
-                            Save Again
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <div className="inline-flex items-center gap-2 bg-[#1DB954]/20 border border-[#1DB954]/40 text-[#1DB954] px-5 py-3 rounded-2xl text-sm font-semibold">
-                            <CheckCircle2 className="w-5 h-5" />
-                            <span>Download Complete! Saved to your device</span>
-                          </div>
-                          <button
-                            onClick={handleDownload}
-                            className="text-xs text-gray-400 hover:text-white underline py-2"
-                          >
-                            Download Again
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  ) : saveTarget === "drive" ? (
+                  {saveTarget === "drive" ? (
                     <button
                       onClick={handleDownload}
-                      disabled={isDownloading}
+                      disabled={isDownloading || (activeJob && (activeJob.status === "in_progress" || activeJob.status === "queued"))}
                       className={`w-full sm:w-auto px-8 py-3.5 rounded-2xl font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 transition shadow-xl ${
-                        isDownloading
+                        isDownloading || (activeJob && (activeJob.status === "in_progress" || activeJob.status === "queued"))
                           ? "bg-[#4285F4]/40 text-white cursor-not-allowed"
                           : "bg-[#4285F4] hover:bg-[#3367D6] text-white hover:shadow-[#4285F4]/30 hover:scale-[1.02] active:scale-[0.98]"
                       }`}
                     >
-                      {isDownloading ? (
+                      {isDownloading || (activeJob && (activeJob.status === "in_progress" || activeJob.status === "queued")) ? (
                         <>
                           <RefreshCw className="w-5 h-5 animate-spin" />
-                          <span>{downloadStep || "Saving to Google Drive..."}</span>
+                          <span>{downloadStep || "Cloud Job Active..."}</span>
                         </>
                       ) : (
                         <>
                           <Cloud className="w-5 h-5 stroke-[2.5]" />
-                          <span>Save {quality} to Google Drive</span>
+                          <span>
+                            {trackInfo.is_collection
+                              ? `Save All ${trackInfo.total_tracks} to Google Drive`
+                              : `Save ${quality} to Google Drive`}
+                          </span>
                         </>
                       )}
                     </button>
