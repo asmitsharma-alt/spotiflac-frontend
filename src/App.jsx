@@ -103,10 +103,98 @@ export default function App() {
     setDownloadSuccess(false);
     try {
       localStorage.removeItem("spotiflac_active_job_id");
+      localStorage.removeItem("spotiflac_pending_job_config");
     } catch {}
   };
 
-  // Load history from localStorage and restore background job
+  const attemptAutoResume = async (pendingConfig) => {
+    if (!pendingConfig || !pendingConfig.url || !driveToken) return false;
+
+    const retryCountKey = `spotiflac_retry_${encodeURIComponent(pendingConfig.url)}`;
+    const currentRetries = parseInt(sessionStorage.getItem(retryCountKey) || "0", 10);
+    if (currentRetries >= 3) {
+      console.warn("[AutoResume] Max auto-resume attempts reached.");
+      return false;
+    }
+    sessionStorage.setItem(retryCountKey, (currentRetries + 1).toString());
+
+    try {
+      console.log(`[AutoResume] Attempting automatic resume for ${pendingConfig.url} (retry ${currentRetries + 1}/3)...`);
+      const response = await fetch(`${API_BASE_URL}/api/jobs/save-to-drive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: pendingConfig.url,
+          quality: pendingConfig.quality || "LOSSLESS",
+          embed_lyrics: pendingConfig.embed_lyrics ?? true,
+          access_token: driveToken,
+        }),
+      });
+
+      if (response.ok) {
+        const newJob = await response.json();
+        setActiveJob(newJob);
+        try {
+          localStorage.setItem("spotiflac_active_job_id", newJob.job_id);
+        } catch {}
+        return true;
+      }
+    } catch (e) {
+      console.warn("[AutoResume] Failed to auto-resume:", e);
+    }
+    return false;
+  };
+
+  const handleResumeJob = async () => {
+    const configStr = localStorage.getItem("spotiflac_pending_job_config");
+    let config = null;
+    try {
+      config = configStr ? JSON.parse(configStr) : null;
+    } catch {}
+
+    const resumeUrl = config?.url || activeJob?.url || url;
+    if (!resumeUrl) return;
+
+    if (!driveToken) {
+      connectGoogleDrive();
+      return;
+    }
+
+    setIsDownloading(true);
+    setDownloadStep("Checking Google Drive and resuming unfinished tracks...");
+    setError(null);
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/jobs/save-to-drive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: resumeUrl.trim(),
+          quality: config?.quality || quality,
+          embed_lyrics: config?.embed_lyrics ?? embedLyrics,
+          access_token: driveToken,
+        }),
+      });
+
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => ({}));
+        throw new Error(errJson.detail || "Failed to resume cloud job.");
+      }
+
+      const jobData = await response.json();
+      setActiveJob(jobData);
+      try {
+        localStorage.setItem("spotiflac_active_job_id", jobData.job_id);
+      } catch {}
+    } catch (e) {
+      setError(e.message || "Failed to resume job.");
+    } finally {
+      setIsDownloading(false);
+      setDownloadStep("");
+    }
+  };
+
+  // Load history from localStorage and restore or auto-resume background job
   useEffect(() => {
     try {
       const saved = localStorage.getItem("spotiflac_history");
@@ -116,10 +204,18 @@ export default function App() {
     const savedJobId = localStorage.getItem("spotiflac_active_job_id");
     if (savedJobId) {
       fetch(`${API_BASE_URL}/api/jobs/${savedJobId}`)
-        .then((r) => {
+        .then(async (r) => {
           if (r.ok) return r.json();
           if (r.status === 404) {
             localStorage.removeItem("spotiflac_active_job_id");
+            const pendingConfigStr = localStorage.getItem("spotiflac_pending_job_config");
+            let pendingConfig = null;
+            try {
+              pendingConfig = pendingConfigStr ? JSON.parse(pendingConfigStr) : null;
+            } catch {}
+            if (pendingConfig && driveToken) {
+              await attemptAutoResume(pendingConfig);
+            }
           }
           return null;
         })
@@ -128,12 +224,15 @@ export default function App() {
             setActiveJob(data);
             if (data.status === "completed") {
               setDownloadSuccess(true);
+              try {
+                localStorage.removeItem("spotiflac_pending_job_config");
+              } catch {}
             }
           }
         })
         .catch(() => {});
     }
-  }, []);
+  }, [driveToken]);
 
   // Poll active background job until completion
   useEffect(() => {
@@ -147,6 +246,9 @@ export default function App() {
           const jobData = await res.json();
           setActiveJob(jobData);
           if (jobData.status === "completed") {
+            try {
+              localStorage.removeItem("spotiflac_pending_job_config");
+            } catch {}
             confetti({
               particleCount: 90,
               spread: 80,
@@ -156,7 +258,18 @@ export default function App() {
             setDownloadSuccess(true);
           }
         } else if (res.status === 404) {
-          // If server redeployed or restarted, the temporary job memory reset
+          // If server redeployed or restarted, attempt auto-resume
+          const pendingConfigStr = localStorage.getItem("spotiflac_pending_job_config");
+          let pendingConfig = null;
+          try {
+            pendingConfig = pendingConfigStr ? JSON.parse(pendingConfigStr) : null;
+          } catch {}
+
+          if (pendingConfig && driveToken) {
+            const resumed = await attemptAutoResume(pendingConfig);
+            if (resumed) return;
+          }
+
           localStorage.removeItem("spotiflac_active_job_id");
           setActiveJob((prev) =>
             prev
@@ -164,7 +277,7 @@ export default function App() {
                   ...prev,
                   status: "failed",
                   error:
-                    "Server refreshed or job session expired. Please click Dismiss and retry.",
+                    "Server refreshed or connection was interrupted. Click 'Resume Transfer' to continue seamlessly from where it left off.",
                 }
               : null
           );
@@ -175,7 +288,7 @@ export default function App() {
     }, 2500);
 
     return () => clearInterval(interval);
-  }, [activeJob?.job_id, activeJob?.status]);
+  }, [activeJob?.job_id, activeJob?.status, driveToken]);
 
   // Check backend health on mount
   useEffect(() => {
@@ -288,6 +401,14 @@ export default function App() {
         setActiveJob(jobData);
         try {
           localStorage.setItem("spotiflac_active_job_id", jobData.job_id);
+          localStorage.setItem(
+            "spotiflac_pending_job_config",
+            JSON.stringify({
+              url: url.trim(),
+              quality: quality,
+              embed_lyrics: embedLyrics,
+            })
+          );
         } catch {}
 
         setIsDownloading(false);
@@ -709,14 +830,24 @@ export default function App() {
               </div>
             )}
 
-            {/* Error or Interruption Alert */}
+            {/* Error or Interruption Alert with 1-Click Resume */}
             {activeJob.status === "failed" && (
-              <div className="mb-5 p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 flex items-start gap-3">
-                <AlertCircle className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
-                <div className="text-xs text-red-200/90 leading-relaxed">
-                  <strong className="text-white">Notice: </strong>
-                  {activeJob.error || "The background task encountered an error or was interrupted. Click Dismiss and retry."}
+              <div className="mb-5 p-3.5 rounded-2xl bg-red-500/10 border border-red-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
+                  <div className="text-xs text-red-200/90 leading-relaxed">
+                    <strong className="text-white">Interrupted: </strong>
+                    {activeJob.error || "The background task encountered an error or was interrupted."}
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={handleResumeJob}
+                  className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-blue-600/30 transition shrink-0 ml-auto sm:ml-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Resume Transfer</span>
+                </button>
               </div>
             )}
 
