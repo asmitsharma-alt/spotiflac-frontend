@@ -777,6 +777,11 @@ export default function App() {
                         <span className="text-gray-200 truncate font-medium">
                           {item.title} - {item.artists}
                         </span>
+                        {item.resumed && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 flex-shrink-0 font-normal">
+                            Already in Drive (Resumed)
+                          </span>
+                        )}
                       </div>
                       {item.web_view_link && (
                         <a
